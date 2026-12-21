@@ -16,6 +16,7 @@ using Microsoft.AspNetCore.Identity;
 using Microsoft.AspNetCore.WebUtilities;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
+using Microsoft.Extensions.Logging;
 using System.Collections.ObjectModel;
 using System.Globalization;
 using System.Net;
@@ -31,7 +32,8 @@ internal sealed class UserRegistrationService(
     IMailService mailService,
     IMultiTenantContextAccessor<AppTenantInfo> multiTenantContextAccessor,
     IOutboxStore outboxStore,
-    IStringLocalizer<IdentityResources> localizer) : IUserRegistrationService
+    IStringLocalizer<IdentityResources> localizer,
+    ILogger<UserRegistrationService> logger) : IUserRegistrationService
 {
     public async Task<string> GetOrCreateFromPrincipalAsync(ClaimsPrincipal principal, CancellationToken cancellationToken = default)
     {
@@ -328,18 +330,45 @@ internal sealed class UserRegistrationService(
         catch
         {
             // e.g. the tenant has no Basic role: the store throws instead of returning a failed result
-            await userManager.DeleteAsync(user);
+            await RemoveUserAfterFailedRoleGrantAsync(user);
             throw;
         }
 
         if (!result.Succeeded)
         {
-            await userManager.DeleteAsync(user);
+            await RemoveUserAfterFailedRoleGrantAsync(user);
             throw new CustomException(
                 "Unable to register the user.",
                 result.Errors.Select(error => error.Description).ToList(),
                 HttpStatusCode.InternalServerError)
                 .Localized<IdentityResources>("Identity.UnableToRegisterUser");
+        }
+    }
+
+    // The removal can fail the same way the grant did (e.g. a ConcurrencyFailure). It must not replace
+    // the grant failure the caller sees, but the role-less account it leaves behind has to be visible
+    // to an operator, so log it with the user id and the error codes.
+    private async Task RemoveUserAfterFailedRoleGrantAsync(FshUser user)
+    {
+        IdentityResult result;
+        try
+        {
+            result = await userManager.DeleteAsync(user);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex,
+                "Could not remove user {UserId} after the default role grant failed. The account is left without a role.",
+                user.Id);
+            return;
+        }
+
+        if (!result.Succeeded && logger.IsEnabled(LogLevel.Warning))
+        {
+            logger.LogWarning(
+                "Could not remove user {UserId} after the default role grant failed: {ErrorCodes}. The account is left without a role.",
+                user.Id,
+                string.Join(", ", result.Errors.Select(error => error.Code)));
         }
     }
 
